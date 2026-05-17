@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CSS Rendering Fixture for firefox-to-org corpus case O</title>
+  <style>
+    /* display: contents removes the wrapper's box but its descendants still render. */
+    .display-contents-wrapper {
+      display: contents;
+    }
+    /* display: none removes the element and its subtree from rendering entirely. */
+    .display-none {
+      display: none;
+    }
+    /* visibility: hidden preserves layout space but suppresses painting. */
+    .visibility-hidden {
+      visibility: hidden;
+    }
+    /* Pseudo-element content has no corresponding DOM node and is invisible to the walker. */
+    .pseudo-only::before {
+      content: "PSEUDO-ELEMENT-ONLY";
+    }
+  </style>
+</head>
+<body>
+  <p>VISIBLE-NORMAL</p>
+  <div class="display-contents-wrapper">
+    <p>VISIBLE-CONTENTS</p>
+  </div>
+  <p class="display-none">HIDDEN-DISPLAY-NONE</p>
+  <p class="visibility-hidden">HIDDEN-VISIBILITY-HIDDEN</p>
+  <p class="pseudo-only"></p>
+  <div id="shadow-host">
+    <p>HOST-LIGHT-DOM-TEXT</p>
+  </div>
+  <script>
+    // Attach a closed shadow root containing content that the walker must not see.
+    // A <slot> element re-projects the light-DOM child so HOST-LIGHT-DOM-TEXT
+    // still renders for visual selection while remaining a normal childNodes entry
+    // of the light-DOM host.
+    (function () {
+      var host = document.getElementById('shadow-host');
+      var root;
+      try {
+        root = host.attachShadow({ mode: 'closed' });
+      } catch (e) {
+        root = host.attachShadow({ mode: 'open' });
+      }
+      root.innerHTML = '<p>SHADOW-DOM-SHOULD-NOT-APPEAR</p><slot></slot>';
+    })();
+  </script>
+</body>
+</html>
