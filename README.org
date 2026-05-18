@@ -1,0 +1,304 @@
+#+TITLE: firefox-to-org
+#+OPTIONS: toc:nil num:nil
+
+* Overview
+
+=firefox-to-org= is a Firefox-side command, dispatched by the
+Tridactyl extension, that converts a user-selected region of any web
+page into org-mode markup and ships the result to a running Emacs
+daemon via =org-protocol=.  The converted text lands in the Emacs
+kill ring, ready to be yanked into any buffer.
+
+The script is a single self-contained JavaScript file
+(=firefox-to-org.js=).  It is loaded by Tridactyl's =js -r= mechanism
+into the page's content-script context.  No build step, no npm
+packages, no extension manifest of its own.
+
+* Usage
+
+1. Open any web page in Firefox.
+2. Select the text region you want to capture.
+3. Press =F8=.
+4. Switch to Emacs and yank with =C-y= into any buffer.
+
+If nothing is selected, an alert says so and the yank target is not
+touched.  If the converted body would exceed the size cap, an alert
+says so and nothing is transmitted.  Any uncaught error during
+processing surfaces as an alert containing the error's name and
+message.
+
+A non-empty browser selection that contains only hidden elements,
+raw-text elements, pseudo-element content, or shadow-DOM content
+converts to an empty org body, which is still dispatched.  An empty
+string is added to the yank target with no visible feedback that
+anything happened.
+
+* Installation
+
+1. Clone this repository.
+
+2. Copy or symlink =firefox-to-org.js= into Tridactyl's loadable-
+   script location.  Create the directory first if Tridactyl has
+   not yet run for this user:
+
+   #+begin_src sh
+   mkdir -p ~/.config/tridactyl
+   cp firefox-to-org.js ~/.config/tridactyl/firefox-to-org.js
+   #+end_src
+
+3. In =~/.config/tridactyl/tridactylrc=, bind a key (the convention
+   here is F8):
+
+   #+begin_example
+   bind <F8> js -r firefox-to-org.js
+   #+end_example
+
+   Then re-source the config from inside Firefox: run =:source=
+   from Tridactyl's command line.
+
+4. Register the =org-protocol:= URL scheme with =xdg-mime= so that
+   Firefox dispatches it to =emacsclient=.  Create the desktop
+   entry once:
+
+   #+begin_src sh
+   mkdir -p ~/.local/share/applications
+   cat > ~/.local/share/applications/org-protocol.desktop <<EOF
+   [Desktop Entry]
+   Name=org-protocol
+   Exec=emacsclient %u
+   Type=Application
+   Terminal=false
+   Categories=Other;
+   MimeType=x-scheme-handler/org-protocol;
+   EOF
+   xdg-mime default org-protocol.desktop x-scheme-handler/org-protocol
+   update-desktop-database ~/.local/share/applications/
+   #+end_src
+
+5. Confirm the resolved handler:
+
+   #+begin_src sh
+   xdg-mime query default x-scheme-handler/org-protocol
+   #+end_src
+
+   The expected output is =org-protocol.desktop=.
+
+6. Confirm the Emacs side: the daemon is running (=emacsclient -c=
+   should open a frame) and the =kill-new= entry registered above
+   appears in =org-protocol-protocol-alist=.
+
+* Pipeline
+
+When the user presses the bound key (F8 by convention), the script:
+
+1. Reads the active text selection via =window.getSelection()=.
+2. Filters out collapsed Ranges; bails out with a visible alert if
+   no non-collapsed Range remains.
+3. Sorts and merges the remaining Ranges into document order with
+   no overlap or adjacency.
+4. For each Range, recursively walks the live DOM bounded by that
+   Range, slicing Text nodes at Range boundaries and pruning hidden
+   Elements (see "What it sees and what it skips" below).
+5. Concatenates the per-Range outputs, collapses runs of three or
+   more consecutive newlines to exactly two, and trims leading and
+   trailing whitespace.
+6. Builds the URL =org-protocol://kill-new?body=ENCODED-BODY= and
+   sets it as the =src= of a hidden iframe.  Firefox sees an
+   external-protocol URL and dispatches it to =xdg-open=, which
+   routes it to =emacsclient=, which delivers it to the Emacs
+   daemon's =org-protocol-protocol-alist= handler.  The handler
+   calls =(kill-new BODY)=.
+7. Removes the hidden iframe after 1500 ms.
+
+An uncaught failure anywhere in this pipeline surfaces as a visible
+alert containing the error's name and message; silent failure is
+not acceptable.
+
+* What it sees and what it skips
+
+** Visibility
+
+Each Element encountered by the walker is classified into one of
+three visibility states:
+
+- *visible* :: the Element has a rendered box.  The walker recurses
+  and emits the Element's tag-specific org markup.
+
+- *hidden* :: the Element is not rendered.  The walker prunes the
+  subtree without emitting anything.  Hidden subtrees do not
+  contribute to the output even if descendants would otherwise be
+  visible.
+
+- *passthrough* :: the Element has CSS =display: contents=, meaning
+  it has no rendered box of its own but its descendants render
+  normally.  The walker recurses but suppresses the Element's
+  tag-specific structural markup.
+
+On Firefox 125 and later, the classification consults
+=Element.checkVisibility()= with =opacityProperty=,
+=visibilityProperty=, and =contentVisibilityAuto= all enabled.  This
+correctly handles =display: none=, =visibility: hidden=,
+=visibility: collapse=, =opacity: 0=, and =content-visibility:
+hidden=.  On older Firefox the script falls back to walking the
+ancestor =display= chain and checking the element's own inherited
+=visibility= property; this fallback does not detect =opacity: 0=
+or =content-visibility: hidden=.
+
+** Raw-text elements
+
+The following tags are skipped without recursion regardless of
+visibility, because none of them represents normal rendered page
+text via its childNodes-visible Text descendants: =script=,
+=style=, =template=, =iframe=, =noembed=, =noframes=, =noscript=.
+=script=, =style=, =noembed=, and =noframes= contain raw HTML or
+code source text as textContent rather than rendered content;
+=template='s real content lives in a =DocumentFragment= that is
+invisible to childNodes traversal; =iframe= renders a separate
+document.  =noscript= is included unconditionally on the reasoning
+that the script itself only runs when JavaScript is enabled at
+runtime, in which case the user-agent stylesheet renders =noscript=
+invisible regardless of parse-time scripting state.
+
+** Shadow DOM and pseudo-elements
+
+Content inside a shadow root is not captured (the walker does not
+cross shadow boundaries).  Content supplied only by CSS =::before=
+or =::after= pseudo-elements has no corresponding DOM node and is
+not captured.  Both omissions are by design.
+
+** Form controls
+
+Text inside form-control elements (=<input>=, =<textarea>=) is not
+captured.  The walker iterates Text-node descendants of the
+selection's Ranges; an =<input>='s value lives in the element's
+=value= property, not in its childNodes.  A selection inside a
+=<textarea>= or =<input>= will typically not produce a Range that
+the walker can traverse meaningfully, and the script's output for
+such a selection will be empty.
+
+** Whitespace
+
+Text-node whitespace is normalised to mirror browser rendering of
+the parent Element's computed =white-space= property:
+
+- Under =pre=, =pre-wrap=, or =break-spaces=: preserved verbatim.
+
+- Otherwise: internal whitespace runs are collapsed to single
+  spaces; whitespace-only Text nodes between inline-content siblings
+  become a single visible space; whitespace-only Text nodes at
+  block boundaries are dropped.
+
+* Org-mode mappings
+
+The walker emits the following org-mode markup for selected HTML
+elements.  Other non-skipped elements pass their inner content
+through unchanged with no wrapping markup added (covers =<span>=,
+=<font>=, custom elements, and anything else not in the raw-text-
+skip list above).
+
+#+begin_example
+<a href="X">Y</a>           ->  [[X][Y]]
+<a href="X">X</a>           ->  [[X]]               (Y empty or Y == X)
+<strong>foo</strong>        ->  *foo*               (and <b>)
+<em>foo</em>                ->  /foo/               (and <i>)
+<code>foo</code>            ->  =foo=               (and <tt>, <kbd>)
+<u>foo</u>                  ->  _foo_
+<s>foo</s>                  ->  +foo+               (and <strike>, <del>)
+<br>                        ->  newline
+<p>...</p>, <div>...</div>  ->  ... followed by blank line
+<h1>...</h1>                ->  * ...   (one star)
+...
+<h6>...</h6>                ->  ****** ...   (six stars)
+<li>foo</li>                ->  - foo               (dash bullets for
+                                                     <ul> and <ol>)
+<pre>...</pre>              ->  #+begin_src ... #+end_src
+<blockquote>...</blockquote>->  #+begin_quote ... #+end_quote
+<img src="X" alt="Y">       ->  [[X][Y]]
+<img src="X" alt="">        ->  [[X]]
+<img src="" alt="Y">        ->  Y    (no malformed [[][Y]])
+<img src="" alt="">         ->  (empty)
+#+end_example
+
+Anchor URLs and image URLs are resolved against the page's base
+URL, so a relative =href= like =#section= or =/path= becomes
+absolute in the org output (matching what Firefox's "Copy Link
+Location" produces).
+
+For anchors, the link text in the org output is trimmed; the
+single-bracket form =[[X]]= is emitted when the trimmed text is
+empty or equal to the resolved URL.  Anchors whose =href= attribute
+is missing or blank emit plain text only, with no bracket markup at
+all.  No scheme filtering is applied: =mailto:=, =javascript:=,
+=data:=, =tel:=, =file:=, and fragment-only URLs are all emitted
+verbatim.
+
+For images, only the =src= attribute is consulted.  Responsive
+images that rely on =srcset= or have a different =currentSrc= than
+=src= will emit the =src= value, which may not be the URL actually
+displayed by Firefox.
+
+* Size limit
+
+The script enforces a 118 350-byte cap on the fully encoded
+=org-protocol://kill-new?body=...= URL (scheme prefix plus
+percent-encoded body, not raw body length alone).  Selections whose
+converted form would exceed this cap cause the script to abort with
+a visible alert rather than transmit a possibly-truncated body.
+The cap reflects an empirical ceiling of Firefox's external-
+protocol URL handoff measured by binary-bisecting a large Wikipedia
+article.
+
+For ordinary prose the cap corresponds to a raw org body of
+approximately 76 KB, comfortably above typical short-to-medium
+selections.
+
+* Dependencies
+
+The end-to-end pipeline requires several pieces to be in place.
+=firefox-to-org.js= itself is small and self-contained, but the
+transport infrastructure is not.
+
+- *Firefox* with the Tridactyl extension installed.
+
+- *Tridactyl* with its native messenger installed (=:nativeinstall=
+  from the Tridactyl command line).  The =js -r= mechanism needs
+  the native messenger to load the script from disk.
+
+- *Org-protocol scheme registration.*  The =org-protocol:= URL
+  scheme must be registered with =xdg-mime= so that Firefox
+  dispatches it to =emacsclient=.  The standard pattern is an
+  =org-protocol.desktop= file in
+  =~/.local/share/applications/= naming =emacsclient %u= as the
+  =Exec= line, plus =xdg-mime default org-protocol.desktop
+  x-scheme-handler/org-protocol=.
+
+- *A running Emacs daemon* (=emacs --daemon= or equivalent) with
+  the =org-protocol= package loaded and a registered handler for
+  the =kill-new= action.  An example handler:
+
+  #+begin_src emacs-lisp
+  (require 'org-protocol)
+  (defun soma--org-protocol-kill-new (info)
+    "Org-protocol handler: kill-new the body parameter."
+    (kill-new (plist-get info :body))
+    nil)
+  (add-to-list 'org-protocol-protocol-alist
+               '("kill-new"
+                 :protocol "kill-new"
+                 :function soma--org-protocol-kill-new))
+  #+end_src
+
+* Project layout
+
+#+begin_example
+firefox-to-org.js                 The content-script command itself.
+test/cc-by-sa-4.0.html            Local snapshot of one Wikipedia
+                                  page used as a reference test
+                                  fixture (not version-controlled).
+test/css-rendering-fixture.html   Self-contained HTML fixture
+                                  exercising display: contents,
+                                  display: none, visibility: hidden,
+                                  pseudo-element content, and a
+                                  closed shadow root.
+README.org                        This file.
+#+end_example
